@@ -1,3 +1,4 @@
+// @ts-nocheck
 import React, { useState, useRef } from 'react';
 import {
     View,
@@ -8,76 +9,153 @@ import {
     ScrollView,
     Alert,
     ActivityIndicator,
-    Modal,
     FlatList,
     Share,
     Dimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../../context/AuthContext';
-import api from '../../services/api';
+import { updateListing } from '../../services/api';
+import { supabase } from '../../services/supabaseClient';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
-export default function ListingDetailScreen({ route, navigation }) {
-    const { listing: initialListing } = route.params;
-    const { user }                    = useAuth();
+// ─── Paleta ──────────────────────────────────────────────────────────────────
+const C = {
+    bg:         '#F0F4F8',
+    surface:    '#FFFFFF',
+    primary:    '#4A90D9',
+    primaryDim: '#D6E8F7',
+    dark:       '#1A2B4B',
+    mid:        '#4A5568',
+    muted:      '#90A0B4',
+    border:     '#DDE3EC',
+    red:        '#E05C5C',
+    green:      '#48BB78',
+    shadow:     'rgba(30,42,56,0.08)',
+    accent:     '#F6A623',
+    gold:       '#F5B800',
+    goldDim:    '#FFF8E0',
+};
 
-    const [listing,   setListing]   = useState(initialListing);
-    const [loading,   setLoading]   = useState(false);
-    const [deleting,  setDeleting]  = useState(false);
-    const [showModal, setShowModal] = useState(false);
-    const [activeImg, setActiveImg] = useState(0);
-    const imgFlatRef                = useRef(null);
+export default function ListingDetailScreen({ route, navigation, listing: listingProp, onChat, onBack, onSellerProfile }) {
+    const { listing: initialListing } = listingProp
+        ? { listing: listingProp }
+        : route?.params ?? {};
 
-    const isOwner = user?.id === listing.user_id;
-    const isSold  = listing.status === 'sold';
+    const { user } = useAuth();
+
+    const [listing,      setListing]      = useState(initialListing);
+    const [loading,      setLoading]      = useState(false);
+    const [deleting,     setDeleting]     = useState(false);
+    const [isFavListing, setIsFavListing] = useState(false);
+    const [activeImg,    setActiveImg]    = useState(0);
+    const imgFlatRef = useRef(null);
+
+    // ── Derivados ─────────────────────────────────────────────
+    const isOwner = user?.id === listing?.user_id;
+    const isSold  = listing?.status === 'sold';
 
     const images = [
-        listing.image_url,
-        ...(Array.isArray(listing.images) ? listing.images : []),
+        listing?.image_url,
+        ...(Array.isArray(listing?.images) ? listing.images : []),
     ].filter(Boolean);
 
-    // ── Compartir ────────────────────────────────────────────────
+    const seller       = listing?.profiles ?? {};
+    const sellerName   = seller?.full_name ?? seller?.name ?? seller?.username ?? 'Vendedor';
+    const sellerAvatar = seller?.avatar_url ?? seller?.avatar ?? null;
+    const sellerMember = seller?.created_at
+        ? `Miembro desde ${new Date(seller.created_at).getFullYear()}`
+        : 'Miembro de Cachivacheros';
+
+    // ── Helpers ───────────────────────────────────────────────
+    const fmtPrice = (val) => `Bs. ${parseFloat(val ?? 0).toFixed(2)}`;
+
+    const conditionLabel = (c) => {
+        switch (c) {
+            case 'new':      return '✨ Nuevo';
+            case 'like_new': return '⭐ Como nuevo';
+            case 'good':     return '👍 Buen estado';
+            default:         return '🔧 Regular';
+        }
+    };
+
+    const goBack = () => {
+        if (onBack) onBack();
+        else navigation?.goBack();
+    };
+
+    const goChat = (data) => {
+        if (onChat) onChat(data);
+        else navigation?.navigate('Chat', data);
+    };
+
+    // ── Ir al perfil del vendedor ─────────────────────────────
+    // SIEMPRE navega a SellerProfileScreen con el id del vendedor
+    const handleSellerProfile = () => {
+        const params = {
+            sellerId:   listing.user_id,
+            sellerName: sellerName,
+            seller,
+        };
+        if (onSellerProfile) {
+            onSellerProfile(params);
+        } else {
+            navigation?.navigate('SellerProfile', params);
+        }
+    };
+
+    // ── Chatear — incluye listingOwnerId ─────────────────────
+    const handleChat = () => {
+        goChat({
+            listingId:      listing.id,
+            receiverId:     listing.user_id,
+            title:          listing.title,
+            listingOwnerId: listing.user_id,   // ← clave para el sistema de valoraciones
+            autoMessage:    null,
+        });
+    };
+
+    // ── Favorito ──────────────────────────────────────────────
+    const handleFavListing = async () => {
+        if (!user) {
+            Alert.alert('Inicia sesión', 'Debes iniciar sesión para guardar favoritos.');
+            return;
+        }
+        const next = !isFavListing;
+        setIsFavListing(next);
+        try {
+            if (next) {
+                const { error } = await supabase
+                    .from('favorites')
+                    .insert({ user_id: user.id, listing_id: listing.id });
+                if (error) throw error;
+                Alert.alert('❤️ Guardado', 'Publicación añadida a tus favoritos.');
+            } else {
+                const { error } = await supabase
+                    .from('favorites')
+                    .delete()
+                    .eq('user_id', user.id)
+                    .eq('listing_id', listing.id);
+                if (error) throw error;
+            }
+        } catch (_) {
+            setIsFavListing(!next);
+            Alert.alert('Error', 'No se pudo actualizar favoritos.');
+        }
+    };
+
+    // ── Compartir ─────────────────────────────────────────────
     const handleShare = async () => {
         try {
             await Share.share({
-                message: `¡Mira este producto en Cachivacheros!\n\n📦 ${listing.title}\n💰 Bs. ${parseFloat(listing.price).toFixed(2)}\n\n${listing.description?.slice(0, 120)}...`,
+                message: `¡Mira este producto en Cachivacheros!\n\n📦 ${listing.title}\n💰 ${fmtPrice(listing.price)}\n\n${listing.description?.slice(0, 120) ?? ''}...`,
                 title:   listing.title,
             });
         } catch (_) {}
     };
 
-    // ── Comprar ──────────────────────────────────────────────────
-    const handleBuy = async () => {
-        setLoading(true);
-        try {
-            await api.post('/orders', { listing_id: listing.id });
-            setShowModal(false);
-            navigation.navigate('chat', {
-                listingId:   listing.id,
-                receiverId:  listing.user_id,
-                title:       listing.title,
-                autoMessage: `¡Hola! Acabo de reservar "${listing.title}" por Bs. ${parseFloat(listing.price).toFixed(2)}. ¿Cómo coordinamos la entrega? 📦`,
-            });
-        } catch {
-            Alert.alert('Error', 'No se pudo realizar la compra. Intenta nuevamente.');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    // ── Chatear ──────────────────────────────────────────────────
-    const handleChat = () => {
-        navigation.navigate('chat', {
-            listingId:   listing.id,
-            receiverId:  listing.user_id,
-            title:       listing.title,
-            autoMessage: null,
-        });
-    };
-
-    // ── Eliminar ─────────────────────────────────────────────────
+    // ── Eliminar ──────────────────────────────────────────────
     const handleDelete = () => {
         Alert.alert(
             '¿Eliminar publicación?',
@@ -89,11 +167,15 @@ export default function ListingDetailScreen({ route, navigation }) {
                     onPress: async () => {
                         setDeleting(true);
                         try {
-                            await api.delete(`/listings/${listing.id}`);
+                            const { error } = await supabase
+                                .from('listings')
+                                .delete()
+                                .eq('id', listing.id);
+                            if (error) throw error;
                             Alert.alert('¡Listo!', 'Tu publicación fue eliminada.', [
-                                { text: 'OK', onPress: () => navigation.goBack() },
+                                { text: 'OK', onPress: goBack },
                             ]);
-                        } catch {
+                        } catch (_) {
                             Alert.alert('Error', 'No se pudo eliminar. Intenta nuevamente.');
                         } finally {
                             setDeleting(false);
@@ -104,7 +186,7 @@ export default function ListingDetailScreen({ route, navigation }) {
         );
     };
 
-    // ── Marcar vendido ───────────────────────────────────────────
+    // ── Marcar vendido ────────────────────────────────────────
     const handleMarkSold = () => {
         Alert.alert(
             '¿Marcar como vendido?',
@@ -115,9 +197,9 @@ export default function ListingDetailScreen({ route, navigation }) {
                     text: 'Confirmar', style: 'default',
                     onPress: async () => {
                         try {
-                            await api.patch(`/listings/${listing.id}`, { status: 'sold' });
-                            setListing(prev => ({ ...prev, status: 'sold' }));
-                        } catch {
+                            const updated = await updateListing(listing.id, { status: 'sold' });
+                            setListing((prev) => ({ ...prev, ...updated }));
+                        } catch (_) {
                             Alert.alert('Error', 'No se pudo actualizar. Intenta nuevamente.');
                         }
                     },
@@ -126,27 +208,25 @@ export default function ListingDetailScreen({ route, navigation }) {
         );
     };
 
+    if (!listing) return null;
+
     return (
         <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
 
-            {/* ── Header ─────────────────────────────────── */}
+            {/* ── Header ───────────────────────────────────────── */}
             <View style={styles.header}>
-                <TouchableOpacity style={styles.headerBtn} onPress={() => navigation.goBack()}>
+                <TouchableOpacity style={styles.headerBtn} onPress={goBack}>
                     <Text style={styles.headerBtnText}>← Volver</Text>
                 </TouchableOpacity>
-
                 <Text style={styles.headerTitle} numberOfLines={1}>Detalle</Text>
-
-                {/* Chip de compartir — limpio con texto */}
                 <TouchableOpacity style={styles.shareBtn} onPress={handleShare}>
-                    <Text style={styles.shareBtnIcon}>⬆</Text>
-                    <Text style={styles.shareBtnText}>Compartir</Text>
+                    <Text style={styles.shareBtnText}>⬆ Compartir</Text>
                 </TouchableOpacity>
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
 
-                {/* ── Galería ───────────────────────────────── */}
+                {/* ── Galería ──────────────────────────────────── */}
                 <View style={styles.galleryContainer}>
                     {images.length > 0 ? (
                         <>
@@ -162,7 +242,7 @@ export default function ListingDetailScreen({ route, navigation }) {
                                     setActiveImg(idx);
                                 }}
                                 renderItem={({ item }) => (
-                                    <Image source={{ uri: item }} style={styles.galleryImage} />
+                                    <Image source={{ uri: item }} style={styles.galleryImage} resizeMode="cover" />
                                 )}
                             />
                             {images.length > 1 && (
@@ -189,6 +269,19 @@ export default function ListingDetailScreen({ route, navigation }) {
                         </View>
                     )}
 
+                    <View style={styles.imageBadgesOverlay}>
+                        {listing.urgent && (
+                            <View style={styles.urgentBadge}>
+                                <Text style={styles.urgentBadgeText}>🔥 Urgente</Text>
+                            </View>
+                        )}
+                        {listing.featured && (
+                            <View style={styles.featuredBadge}>
+                                <Text style={styles.featuredBadgeText}>⭐ Destacado</Text>
+                            </View>
+                        )}
+                    </View>
+
                     {isSold && (
                         <View style={styles.soldOverlay}>
                             <Text style={styles.soldOverlayText}>VENDIDO</Text>
@@ -198,7 +291,7 @@ export default function ListingDetailScreen({ route, navigation }) {
 
                 <View style={styles.content}>
 
-                    {/* Badges */}
+                    {/* ── Badges metadatos ─────────────────────── */}
                     <View style={styles.badgesRow}>
                         {listing.category && (
                             <View style={styles.categoryBadge}>
@@ -207,12 +300,7 @@ export default function ListingDetailScreen({ route, navigation }) {
                         )}
                         {listing.condition && (
                             <View style={styles.conditionBadge}>
-                                <Text style={styles.conditionBadgeText}>
-                                    {listing.condition === 'new'      ? '✨ Nuevo'
-                                   : listing.condition === 'like_new' ? '⭐ Como nuevo'
-                                   : listing.condition === 'good'     ? '👍 Buen estado'
-                                   : '🔧 Regular'}
-                                </Text>
+                                <Text style={styles.conditionBadgeText}>{conditionLabel(listing.condition)}</Text>
                             </View>
                         )}
                         {listing.location && (
@@ -222,11 +310,11 @@ export default function ListingDetailScreen({ route, navigation }) {
                         )}
                     </View>
 
-                    {/* Título y precio */}
+                    {/* ── Título y precio ───────────────────────── */}
                     <Text style={styles.title}>{listing.title}</Text>
                     <View style={styles.priceRow}>
                         <Text style={[styles.price, isSold && styles.priceStrike]}>
-                            Bs. {parseFloat(listing.price).toFixed(2)}
+                            {fmtPrice(listing.price)}
                         </Text>
                         {!isSold ? (
                             <View style={styles.availableBadge}>
@@ -234,64 +322,108 @@ export default function ListingDetailScreen({ route, navigation }) {
                                 <Text style={styles.availableText}>Disponible</Text>
                             </View>
                         ) : (
-                            <View style={styles.soldBadge}>
-                                <Text style={styles.soldBadgeText}>❌ Vendido</Text>
+                            <View style={styles.soldStatusBadge}>
+                                <Text style={styles.soldStatusBadgeText}>❌ Vendido</Text>
                             </View>
                         )}
                     </View>
 
+                    {/* ── Delivery ─────────────────────────────── */}
                     {listing.delivery && (
                         <View style={styles.deliveryBadge}>
                             <Text style={styles.deliveryText}>
                                 🚚 Delivery disponible
                                 {listing.delivery_cost > 0
-                                    ? ` · Bs. ${parseFloat(listing.delivery_cost).toFixed(2)}`
+                                    ? ` · ${fmtPrice(listing.delivery_cost)}`
                                     : ' · Gratis'}
                             </Text>
                         </View>
                     )}
 
+                    {typeof listing.views === 'number' && (
+                        <Text style={styles.viewsText}>👁 {listing.views} visualizaciones</Text>
+                    )}
+
                     <View style={styles.divider} />
 
-                    {/* Descripción */}
+                    {/* ── Descripción ──────────────────────────── */}
                     <Text style={styles.sectionTitle}>📝 Descripción</Text>
                     <Text style={styles.description}>{listing.description}</Text>
 
                     <View style={styles.divider} />
 
-                    {/* Vendedor */}
-                    <Text style={styles.sectionTitle}>👤 Vendedor</Text>
-                    <View style={styles.sellerCard}>
-                        <View style={styles.sellerAvatar}>
-                            <Text style={{ fontSize: 28 }}>👤</Text>
+                    {/* ════════════════════════════════════════════
+                        TARJETA DEL VENDEDOR — siempre visible,
+                        tappable para ir a su perfil completo
+                    ════════════════════════════════════════════ */}
+                    <Text style={styles.sectionTitle}>🏪 Vendedor</Text>
+
+                    <TouchableOpacity
+                        style={styles.sellerCard}
+                        onPress={handleSellerProfile}
+                        activeOpacity={0.85}
+                    >
+                        {/* Avatar */}
+                        <View style={styles.sellerAvatarWrap}>
+                            {sellerAvatar ? (
+                                <Image
+                                    source={{ uri: sellerAvatar }}
+                                    style={styles.sellerAvatarImg}
+                                    resizeMode="cover"
+                                />
+                            ) : (
+                                <View style={styles.sellerAvatarFallback}>
+                                    <Text style={styles.sellerAvatarInitial}>
+                                        {sellerName.charAt(0).toUpperCase()}
+                                    </Text>
+                                </View>
+                            )}
+                            <View style={styles.sellerOnlineDot} />
                         </View>
+
+                        {/* Info */}
                         <View style={styles.sellerInfo}>
-                            <Text style={styles.sellerName}>{listing.user?.name}</Text>
-                            <Text style={styles.sellerSub}>Miembro de Cachivacheros</Text>
+                            <Text style={styles.sellerName}>{sellerName}</Text>
+                            <Text style={styles.sellerSub}>{sellerMember}</Text>
+                            {seller?.location ? (
+                                <Text style={styles.sellerLocation}>📍 {seller.location}</Text>
+                            ) : null}
+                            <View style={styles.sellerVerifiedBadge}>
+                                <Text style={styles.sellerVerifiedText}>✓ Verificado</Text>
+                            </View>
                         </View>
-                        {!isOwner && (
-                            <TouchableOpacity style={styles.sellerChatBtn} onPress={handleChat}>
-                                <Text style={styles.sellerChatTxt}>💬</Text>
-                            </TouchableOpacity>
-                        )}
-                    </View>
+
+                        {/* Chevron */}
+                        <View style={styles.sellerChevronWrap}>
+                            <Text style={styles.sellerProfileHint}>Ver tienda</Text>
+                            <Text style={styles.sellerChevron}>›</Text>
+                        </View>
+                    </TouchableOpacity>
+
+                    {/* ── Botón secundario: ver perfil completo ── */}
+                    {!isOwner && (
+                        <TouchableOpacity
+                            style={styles.viewProfileBtn}
+                            onPress={handleSellerProfile}
+                        >
+                            <Text style={styles.viewProfileBtnTxt}>
+                                👤 Ver perfil completo y reseñas
+                            </Text>
+                            <Text style={styles.viewProfileChevron}>›</Text>
+                        </TouchableOpacity>
+                    )}
 
                     {/* ── Panel del dueño ──────────────────────── */}
                     {isOwner && (
                         <>
                             <View style={styles.divider} />
-
                             <View style={styles.ownerPanel}>
-
-                                {/* Cabecera */}
                                 <View style={styles.ownerPanelHeader}>
                                     <Text style={styles.ownerPanelIcon}>⚙️</Text>
                                     <View style={{ flex: 1 }}>
                                         <Text style={styles.ownerPanelTitle}>Gestionar publicación</Text>
                                         <Text style={styles.ownerPanelSub}>
-                                            {isSold
-                                                ? 'Marcada como vendida'
-                                                : 'Activa · visible para compradores'}
+                                            {isSold ? 'Marcada como vendida' : 'Activa · visible para compradores'}
                                         </Text>
                                     </View>
                                     <View style={[styles.ownerStatusPill, isSold && styles.ownerStatusPillSold]}>
@@ -301,24 +433,17 @@ export default function ListingDetailScreen({ route, navigation }) {
                                         </Text>
                                     </View>
                                 </View>
-
                                 <View style={styles.ownerPanelDivider} />
-
-                                {/* Fila: Editar + Marcar vendido */}
                                 <View style={styles.ownerRow}>
                                     <TouchableOpacity
                                         style={styles.ownerBtnEdit}
-                                        onPress={() => navigation.navigate('EditListing', { listing })}
+                                        onPress={() => navigation?.navigate('EditListing', { listing })}
                                     >
                                         <Text style={styles.ownerBtnIcon}>✏️</Text>
                                         <Text style={styles.ownerBtnEditTxt}>Editar</Text>
                                     </TouchableOpacity>
-
                                     {!isSold ? (
-                                        <TouchableOpacity
-                                            style={styles.ownerBtnSold}
-                                            onPress={handleMarkSold}
-                                        >
+                                        <TouchableOpacity style={styles.ownerBtnSold} onPress={handleMarkSold}>
                                             <Text style={styles.ownerBtnIcon}>✅</Text>
                                             <Text style={styles.ownerBtnSoldTxt}>Marcar vendido</Text>
                                         </TouchableOpacity>
@@ -328,37 +453,34 @@ export default function ListingDetailScreen({ route, navigation }) {
                                         </View>
                                     )}
                                 </View>
-
-                                {/* Eliminar — fila completa, separada */}
                                 <TouchableOpacity
                                     style={styles.ownerBtnDelete}
                                     onPress={handleDelete}
                                     disabled={deleting}
                                 >
-                                    {deleting ? (
-                                        <ActivityIndicator color="#E63946" size="small" />
-                                    ) : (
-                                        <>
-                                            <Text style={styles.ownerBtnIcon}>🗑️</Text>
-                                            <Text style={styles.ownerBtnDeleteTxt}>Eliminar publicación</Text>
-                                        </>
-                                    )}
+                                    {deleting
+                                        ? <ActivityIndicator color={C.red} size="small" />
+                                        : (
+                                            <>
+                                                <Text style={styles.ownerBtnIcon}>🗑️</Text>
+                                                <Text style={styles.ownerBtnDeleteTxt}>Eliminar publicación</Text>
+                                            </>
+                                        )
+                                    }
                                 </TouchableOpacity>
-
                             </View>
                         </>
                     )}
 
-                    {/* Cómo funciona */}
+                    {/* ── Cómo funciona ─────────────────────────── */}
                     {!isOwner && !isSold && (
                         <>
                             <View style={styles.divider} />
                             <View style={styles.infoBox}>
                                 <Text style={styles.infoTitle}>💡 ¿Cómo funciona?</Text>
-                                <Text style={styles.infoItem}>1️⃣  Presiona "Comprar ahora" para reservar</Text>
-                                <Text style={styles.infoItem}>2️⃣  Chatea con el vendedor para coordinar</Text>
-                                <Text style={styles.infoItem}>3️⃣  Acuerden lugar y forma de pago</Text>
-                                <Text style={styles.infoItem}>4️⃣  ¡Disfruta tu compra!</Text>
+                                <Text style={styles.infoItem}>1️⃣  Guarda en favoritos o chatea con el vendedor</Text>
+                                <Text style={styles.infoItem}>2️⃣  Coordinen lugar y forma de pago</Text>
+                                <Text style={styles.infoItem}>3️⃣  Valora al vendedor cuando termines 🌟</Text>
                             </View>
                         </>
                     )}
@@ -367,18 +489,26 @@ export default function ListingDetailScreen({ route, navigation }) {
                 </View>
             </ScrollView>
 
-            {/* ── Botones de acción ─────────────────────── */}
+            {/* ── Barra inferior ───────────────────────────────── */}
+
+            {/* Comprador: producto disponible */}
             {!isOwner && !isSold && (
                 <View style={styles.actions}>
                     <TouchableOpacity style={styles.btnChat} onPress={handleChat}>
                         <Text style={styles.btnChatText}>💬 Chatear</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.btnBuy} onPress={() => setShowModal(true)}>
-                        <Text style={styles.btnBuyText}>🛍️ Comprar ahora</Text>
+                    <TouchableOpacity
+                        style={[styles.btnFav, isFavListing && styles.btnFavActive]}
+                        onPress={handleFavListing}
+                    >
+                        <Text style={styles.btnFavText}>
+                            {isFavListing ? '❤️ Guardado' : '🤍 Favorito'}
+                        </Text>
                     </TouchableOpacity>
                 </View>
             )}
 
+            {/* Dueño */}
             {isOwner && (
                 <View style={styles.ownerBar}>
                     <View style={styles.ownerBarDot} />
@@ -386,205 +516,138 @@ export default function ListingDetailScreen({ route, navigation }) {
                 </View>
             )}
 
+            {/* Comprador: producto vendido */}
             {!isOwner && isSold && (
                 <View style={styles.soldBar}>
                     <Text style={styles.soldBarText}>Este producto ya fue vendido</Text>
                 </View>
             )}
 
-            {/* ── Modal confirmar compra ─────────────────── */}
-            <Modal
-                visible={showModal}
-                transparent
-                animationType="slide"
-                onRequestClose={() => setShowModal(false)}
-            >
-                <View style={styles.modalOverlay}>
-                    <View style={styles.modalCard}>
-                        <View style={styles.modalHandle} />
-                        <Text style={styles.modalTitle}>Confirmar compra</Text>
-
-                        <View style={styles.modalProduct}>
-                            {images[0] && (
-                                <Image source={{ uri: images[0] }} style={styles.modalImage} />
-                            )}
-                            <View style={{ flex: 1 }}>
-                                <Text style={styles.modalProductName} numberOfLines={2}>
-                                    {listing.title}
-                                </Text>
-                                <Text style={styles.modalPrice}>
-                                    Bs. {parseFloat(listing.price).toFixed(2)}
-                                </Text>
-                                {listing.delivery && (
-                                    <Text style={styles.modalDelivery}>
-                                        🚚 {listing.delivery_cost > 0
-                                            ? `+ Bs. ${parseFloat(listing.delivery_cost).toFixed(2)} delivery`
-                                            : 'Delivery gratis'}
-                                    </Text>
-                                )}
-                            </View>
-                        </View>
-
-                        <View style={styles.modalDivider} />
-
-                        <Text style={styles.modalNote}>
-                            ⚠️ Al confirmar, el producto quedará reservado para ti. Coordina el pago directamente con el vendedor por el chat.
-                        </Text>
-
-                        <View style={styles.modalActions}>
-                            <TouchableOpacity
-                                style={styles.modalCancel}
-                                onPress={() => setShowModal(false)}
-                            >
-                                <Text style={styles.modalCancelText}>Cancelar</Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                                style={styles.modalConfirm}
-                                onPress={handleBuy}
-                                disabled={loading}
-                            >
-                                {loading
-                                    ? <ActivityIndicator color="#fff" />
-                                    : <Text style={styles.modalConfirmText}>✅ Confirmar</Text>
-                                }
-                            </TouchableOpacity>
-                        </View>
-                    </View>
-                </View>
-            </Modal>
         </SafeAreaView>
     );
 }
 
+// ─── Estilos ─────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-    container:            { flex: 1, backgroundColor: '#F1FAEE' },
+    container: { flex: 1, backgroundColor: C.bg },
 
-    // Header
-    header:               { backgroundColor: '#1D3557', paddingHorizontal: 16, paddingVertical: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    headerBtn:            { width: 80 },
-    headerBtnText:        { color: '#A8DADC', fontSize: 15 },
-    headerTitle:          { color: '#fff', fontSize: 16, fontWeight: '700', flex: 1, textAlign: 'center' },
+    // ── Header ──
+    header:        { backgroundColor: C.dark, paddingHorizontal: 16, paddingVertical: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    headerBtn:     { width: 80 },
+    headerBtnText: { color: C.muted, fontSize: 15 },
+    headerTitle:   { color: C.surface, fontSize: 16, fontWeight: '700', flex: 1, textAlign: 'center' },
+    shareBtn:      { backgroundColor: 'rgba(255,255,255,0.08)', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 20, borderWidth: 1, borderColor: 'rgba(255,255,255,0.15)' },
+    shareBtnText:  { color: C.primary, fontSize: 13, fontWeight: '600' },
 
-    // Chip compartir
-    shareBtn:             { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#ffffff18', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 20, borderWidth: 1, borderColor: '#ffffff25' },
-    shareBtnIcon:         { color: '#A8DADC', fontSize: 12, fontWeight: '800' },
-    shareBtnText:         { color: '#A8DADC', fontSize: 13, fontWeight: '600' },
+    // ── Galería ──
+    galleryContainer:   { position: 'relative' },
+    galleryImage:       { width: SCREEN_WIDTH, height: 300 },
+    imagePlaceholder:   { width: '100%', height: 280, backgroundColor: C.border, justifyContent: 'center', alignItems: 'center' },
+    dotsRow:            { position: 'absolute', bottom: 12, alignSelf: 'center', flexDirection: 'row', gap: 6 },
+    dot:                { width: 7, height: 7, borderRadius: 3.5, backgroundColor: 'rgba(255,255,255,0.45)' },
+    dotActive:          { backgroundColor: C.surface, width: 18 },
+    imgCounter:         { position: 'absolute', top: 12, right: 12, backgroundColor: 'rgba(0,0,0,0.45)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 },
+    imgCounterText:     { color: C.surface, fontSize: 12, fontWeight: '600' },
+    imageBadgesOverlay: { position: 'absolute', top: 12, left: 12, flexDirection: 'row', gap: 6 },
+    urgentBadge:        { backgroundColor: C.accent, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 },
+    urgentBadgeText:    { color: '#fff', fontSize: 11, fontWeight: '700' },
+    featuredBadge:      { backgroundColor: C.primary, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 },
+    featuredBadgeText:  { color: '#fff', fontSize: 11, fontWeight: '700' },
+    soldOverlay:        { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(30,42,56,0.5)', justifyContent: 'center', alignItems: 'center' },
+    soldOverlayText:    { color: C.surface, fontSize: 32, fontWeight: '900', letterSpacing: 4, transform: [{ rotate: '-15deg' }], borderWidth: 3, borderColor: C.surface, paddingHorizontal: 16, paddingVertical: 6, borderRadius: 4 },
 
-    // Galería
-    galleryContainer:     { position: 'relative' },
-    galleryImage:         { width: SCREEN_WIDTH, height: 300, resizeMode: 'cover' },
-    imagePlaceholder:     { width: '100%', height: 280, backgroundColor: '#e8e8e8', justifyContent: 'center', alignItems: 'center' },
-    dotsRow:              { position: 'absolute', bottom: 12, alignSelf: 'center', flexDirection: 'row', gap: 6 },
-    dot:                  { width: 7, height: 7, borderRadius: 3.5, backgroundColor: '#ffffff60' },
-    dotActive:            { backgroundColor: '#fff', width: 18 },
-    imgCounter:           { position: 'absolute', top: 12, right: 12, backgroundColor: '#00000060', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 },
-    imgCounterText:       { color: '#fff', fontSize: 12, fontWeight: '600' },
-    soldOverlay:          { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#00000055', justifyContent: 'center', alignItems: 'center' },
-    soldOverlayText:      { color: '#fff', fontSize: 32, fontWeight: '900', letterSpacing: 4, transform: [{ rotate: '-15deg' }], borderWidth: 4, borderColor: '#fff', paddingHorizontal: 16, paddingVertical: 6, borderRadius: 4 },
+    // ── Contenido ──
+    content:            { padding: 18, gap: 12 },
+    badgesRow:          { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    categoryBadge:      { backgroundColor: C.primaryDim, paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
+    categoryBadgeText:  { color: C.primary, fontSize: 12, fontWeight: '600' },
+    conditionBadge:     { backgroundColor: '#E8F8F0', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
+    conditionBadgeText: { color: C.green, fontSize: 12, fontWeight: '600' },
+    locationBadge:      { backgroundColor: '#FFF4E6', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
+    locationBadgeText:  { color: C.accent, fontSize: 12, fontWeight: '600' },
+    title:              { fontSize: 22, fontWeight: '700', color: C.dark },
+    priceRow:           { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    price:              { fontSize: 28, fontWeight: '800', color: C.red },
+    priceStrike:        { textDecorationLine: 'line-through', color: C.muted },
+    availableBadge:     { flexDirection: 'row', alignItems: 'center', backgroundColor: '#E8F8F0', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20, gap: 6 },
+    availableDot:       { width: 8, height: 8, borderRadius: 4, backgroundColor: C.green },
+    availableText:      { color: C.green, fontSize: 13, fontWeight: '600' },
+    soldStatusBadge:    { backgroundColor: '#FDECEA', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
+    soldStatusBadgeText:{ color: C.red, fontSize: 13, fontWeight: '600' },
+    deliveryBadge:      { backgroundColor: C.primaryDim, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, borderWidth: 1, borderColor: C.primary },
+    deliveryText:       { color: C.primary, fontSize: 13, fontWeight: '600' },
+    viewsText:          { color: C.muted, fontSize: 12 },
+    divider:            { height: 1, backgroundColor: C.border },
+    sectionTitle:       { fontSize: 15, fontWeight: '700', color: C.dark },
+    description:        { fontSize: 15, color: C.mid, lineHeight: 24 },
 
-    // Contenido
-    content:              { padding: 18, gap: 12 },
-    badgesRow:            { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-    categoryBadge:        { backgroundColor: '#E8F4FD', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
-    categoryBadgeText:    { color: '#457B9D', fontSize: 12, fontWeight: '600' },
-    conditionBadge:       { backgroundColor: '#E8F8F0', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
-    conditionBadgeText:   { color: '#2ecc71', fontSize: 12, fontWeight: '600' },
-    locationBadge:        { backgroundColor: '#FFF3E0', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
-    locationBadgeText:    { color: '#F4A261', fontSize: 12, fontWeight: '600' },
-    title:                { fontSize: 22, fontWeight: '700', color: '#1D3557' },
-    priceRow:             { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    price:                { fontSize: 28, fontWeight: '800', color: '#E63946' },
-    priceStrike:          { textDecorationLine: 'line-through', color: '#aaa' },
-    availableBadge:       { flexDirection: 'row', alignItems: 'center', backgroundColor: '#e8f8f0', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20, gap: 6 },
-    availableDot:         { width: 8, height: 8, borderRadius: 4, backgroundColor: '#2ecc71' },
-    availableText:        { color: '#2ecc71', fontSize: 13, fontWeight: '600' },
-    soldBadge:            { backgroundColor: '#fdecea', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
-    soldBadgeText:        { color: '#E63946', fontSize: 13, fontWeight: '600' },
-    deliveryBadge:        { backgroundColor: '#EEF6FF', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, borderWidth: 1, borderColor: '#A8DADC' },
-    deliveryText:         { color: '#457B9D', fontSize: 13, fontWeight: '600' },
-    divider:              { height: 1, backgroundColor: '#eee' },
-    sectionTitle:         { fontSize: 15, fontWeight: '700', color: '#1D3557' },
-    description:          { fontSize: 15, color: '#444', lineHeight: 24 },
+    // ── Tarjeta vendedor ──
+    sellerCard: {
+        flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface,
+        borderRadius: 16, padding: 16, borderWidth: 1, borderColor: C.border, gap: 12,
+        shadowColor: '#000', shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.07, shadowRadius: 8, elevation: 3,
+    },
+    sellerAvatarWrap:     { position: 'relative', width: 58, height: 58 },
+    sellerAvatarImg:      { width: 58, height: 58, borderRadius: 29, borderWidth: 2, borderColor: C.primary },
+    sellerAvatarFallback: { width: 58, height: 58, borderRadius: 29, backgroundColor: C.primaryDim, borderWidth: 2, borderColor: C.primary, justifyContent: 'center', alignItems: 'center' },
+    sellerAvatarInitial:  { fontSize: 24, fontWeight: '800', color: C.primary },
+    sellerOnlineDot:      { position: 'absolute', bottom: 1, right: 1, width: 14, height: 14, borderRadius: 7, backgroundColor: C.green, borderWidth: 2, borderColor: C.surface },
+    sellerInfo:           { flex: 1, gap: 3 },
+    sellerName:           { fontSize: 16, fontWeight: '700', color: C.dark },
+    sellerSub:            { fontSize: 12, color: C.muted },
+    sellerLocation:       { fontSize: 12, color: C.accent },
+    sellerVerifiedBadge:  { alignSelf: 'flex-start', backgroundColor: '#E8F8F0', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 3, borderWidth: 1, borderColor: '#A3D9B1' },
+    sellerVerifiedText:   { fontSize: 11, fontWeight: '700', color: C.green },
+    sellerChevronWrap:    { alignItems: 'center' },
+    sellerProfileHint:    { fontSize: 10, color: C.muted, marginBottom: 1 },
+    sellerChevron:        { fontSize: 26, color: C.muted, fontWeight: '300' },
 
-    // Vendedor
-    sellerCard:           { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 14, padding: 14, borderWidth: 1, borderColor: '#eee', gap: 12 },
-    sellerAvatar:         { width: 50, height: 50, borderRadius: 25, backgroundColor: '#F1FAEE', justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: '#A8DADC' },
-    sellerInfo:           { flex: 1 },
-    sellerName:           { fontSize: 16, fontWeight: '700', color: '#1D3557' },
-    sellerSub:            { fontSize: 12, color: '#888', marginTop: 2 },
-    sellerChatBtn:        { width: 40, height: 40, borderRadius: 20, backgroundColor: '#F1FAEE', borderWidth: 1, borderColor: '#A8DADC', justifyContent: 'center', alignItems: 'center' },
-    sellerChatTxt:        { fontSize: 18 },
+    // Botón ver perfil completo
+    viewProfileBtn:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: C.primaryDim, borderRadius: 12, paddingHorizontal: 16, paddingVertical: 13, borderWidth: 1, borderColor: C.primary },
+    viewProfileBtnTxt:  { fontSize: 14, color: C.dark, fontWeight: '600' },
+    viewProfileChevron: { fontSize: 22, color: C.primary, fontWeight: '300' },
 
-    // ── Panel del dueño ─────────────────────────────────────────
-    ownerPanel:           { backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#E2E8F0', overflow: 'hidden' },
+    // ── Panel dueño ──
+    ownerPanel:          { backgroundColor: C.surface, borderRadius: 16, borderWidth: 1, borderColor: C.border, overflow: 'hidden' },
+    ownerPanelHeader:    { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14, gap: 10 },
+    ownerPanelIcon:      { fontSize: 22 },
+    ownerPanelTitle:     { fontSize: 15, fontWeight: '700', color: C.dark },
+    ownerPanelSub:       { fontSize: 12, color: C.muted, marginTop: 1 },
+    ownerStatusPill:     { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#E8F8F0', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20, borderWidth: 1, borderColor: '#A3D9B1' },
+    ownerStatusPillSold: { backgroundColor: '#FDECEA', borderColor: '#F5B8B8' },
+    ownerStatusDot:      { width: 7, height: 7, borderRadius: 3.5, backgroundColor: C.green },
+    ownerStatusDotSold:  { backgroundColor: C.red },
+    ownerStatusTxt:      { fontSize: 12, fontWeight: '700', color: C.green },
+    ownerStatusTxtSold:  { color: C.red },
+    ownerPanelDivider:   { height: 1, backgroundColor: C.bg },
+    ownerRow:            { flexDirection: 'row', padding: 12, gap: 10 },
+    ownerBtnIcon:        { fontSize: 16 },
+    ownerBtnEdit:        { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: C.primaryDim, borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: C.primary },
+    ownerBtnEditTxt:     { color: C.dark, fontSize: 13, fontWeight: '700' },
+    ownerBtnSold:        { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#E8F8F0', borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: '#A3D9B1' },
+    ownerBtnSoldTxt:     { color: C.green, fontSize: 13, fontWeight: '700' },
+    ownerBtnDisabled:    { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: C.bg, borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: C.border },
+    ownerBtnDisabledTxt: { color: C.muted, fontSize: 13, fontWeight: '600' },
+    ownerBtnDelete:      { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: 12, marginBottom: 12, backgroundColor: '#FDF0F0', borderRadius: 12, paddingVertical: 14, borderWidth: 1, borderColor: '#F5B8B8' },
+    ownerBtnDeleteTxt:   { color: C.red, fontSize: 14, fontWeight: '700' },
 
-    ownerPanelHeader:     { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14, gap: 10 },
-    ownerPanelIcon:       { fontSize: 22 },
-    ownerPanelTitle:      { fontSize: 15, fontWeight: '700', color: '#1D3557' },
-    ownerPanelSub:        { fontSize: 12, color: '#888', marginTop: 1 },
+    // ── Info box ──
+    infoBox:   { backgroundColor: '#FFFBEB', borderRadius: 12, padding: 16, borderWidth: 1, borderColor: C.accent, gap: 8 },
+    infoTitle: { fontSize: 14, fontWeight: '700', color: C.dark, marginBottom: 4 },
+    infoItem:  { fontSize: 13, color: C.mid, lineHeight: 20 },
 
-    // Pill de estado activo/vendido
-    ownerStatusPill:      { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#F0FBF4', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20, borderWidth: 1, borderColor: '#A3D9B1' },
-    ownerStatusPillSold:  { backgroundColor: '#FFF0F0', borderColor: '#FBBCBC' },
-    ownerStatusDot:       { width: 7, height: 7, borderRadius: 3.5, backgroundColor: '#2ecc71' },
-    ownerStatusDotSold:   { backgroundColor: '#E63946' },
-    ownerStatusTxt:       { fontSize: 12, fontWeight: '700', color: '#1a7a3a' },
-    ownerStatusTxtSold:   { color: '#E63946' },
+    // ── Barras inferiores ──
+    actions:      { flexDirection: 'row', padding: 16, gap: 12, backgroundColor: C.surface, borderTopWidth: 1, borderTopColor: C.border },
+    btnChat:      { flex: 1, backgroundColor: C.primary, borderRadius: 14, paddingVertical: 16, alignItems: 'center', shadowColor: C.primary, shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.3, shadowRadius: 6, elevation: 4 },
+    btnChatText:  { color: '#fff', fontSize: 15, fontWeight: '700' },
+    btnFav:       { flex: 1, backgroundColor: C.surface, borderRadius: 14, paddingVertical: 16, alignItems: 'center', borderWidth: 2, borderColor: C.border },
+    btnFavActive: { backgroundColor: '#FDECEA', borderColor: C.red },
+    btnFavText:   { color: C.dark, fontSize: 15, fontWeight: '700' },
 
-    ownerPanelDivider:    { height: 1, backgroundColor: '#F0F4F8' },
-
-    // Fila de botones Editar + Marcar vendido
-    ownerRow:             { flexDirection: 'row', padding: 12, gap: 10 },
-
-    ownerBtnIcon:         { fontSize: 16 },
-
-    ownerBtnEdit:         { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#F0F6FF', borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: '#C5DCEF' },
-    ownerBtnEditTxt:      { color: '#1D3557', fontSize: 13, fontWeight: '700' },
-
-    ownerBtnSold:         { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#F0FBF4', borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: '#A3D9B1' },
-    ownerBtnSoldTxt:      { color: '#1a7a3a', fontSize: 13, fontWeight: '700' },
-
-    ownerBtnDisabled:     { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#f5f5f5', borderRadius: 12, paddingVertical: 13, borderWidth: 1, borderColor: '#e0e0e0' },
-    ownerBtnDisabledTxt:  { color: '#aaa', fontSize: 13, fontWeight: '600' },
-
-    // Botón eliminar — ancho completo
-    ownerBtnDelete:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: 12, marginBottom: 12, backgroundColor: '#FFF5F5', borderRadius: 12, paddingVertical: 14, borderWidth: 1, borderColor: '#FBBCBC' },
-    ownerBtnDeleteTxt:    { color: '#E63946', fontSize: 14, fontWeight: '700' },
-
-    // Info box
-    infoBox:              { backgroundColor: '#FFF9E6', borderRadius: 12, padding: 16, borderWidth: 1, borderColor: '#F4A261', gap: 8 },
-    infoTitle:            { fontSize: 14, fontWeight: '700', color: '#1D3557', marginBottom: 4 },
-    infoItem:             { fontSize: 13, color: '#555', lineHeight: 20 },
-
-    // Barra de acciones
-    actions:              { flexDirection: 'row', padding: 16, gap: 12, backgroundColor: '#fff', borderTopWidth: 1, borderTopColor: '#eee' },
-    btnChat:              { flex: 1, borderWidth: 2, borderColor: '#1D3557', borderRadius: 14, paddingVertical: 15, alignItems: 'center' },
-    btnChatText:          { color: '#1D3557', fontSize: 15, fontWeight: '700' },
-    btnBuy:               { flex: 2, backgroundColor: '#E63946', borderRadius: 14, paddingVertical: 15, alignItems: 'center' },
-    btnBuyText:           { color: '#fff', fontSize: 15, fontWeight: '700' },
-
-    ownerBar:             { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#1D3557', padding: 16 },
-    ownerBarDot:          { width: 8, height: 8, borderRadius: 4, backgroundColor: '#2ecc71' },
-    ownerBarText:         { color: '#A8DADC', fontSize: 14, fontWeight: '600' },
-
-    soldBar:              { backgroundColor: '#888', padding: 16, alignItems: 'center' },
-    soldBarText:          { color: '#fff', fontSize: 14, fontWeight: '600' },
-
-    // Modal
-    modalOverlay:         { flex: 1, backgroundColor: '#00000080', justifyContent: 'flex-end' },
-    modalCard:            { backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 24, gap: 16, paddingBottom: 36 },
-    modalHandle:          { width: 40, height: 4, backgroundColor: '#ddd', borderRadius: 2, alignSelf: 'center', marginBottom: 6 },
-    modalTitle:           { fontSize: 20, fontWeight: '700', color: '#1D3557', textAlign: 'center' },
-    modalProduct:         { flexDirection: 'row', gap: 12, alignItems: 'center' },
-    modalImage:           { width: 70, height: 70, borderRadius: 10, resizeMode: 'cover' },
-    modalProductName:     { fontSize: 15, fontWeight: '600', color: '#1D3557' },
-    modalPrice:           { fontSize: 20, fontWeight: '800', color: '#E63946', marginTop: 4 },
-    modalDelivery:        { fontSize: 12, color: '#457B9D', marginTop: 4 },
-    modalDivider:         { height: 1, backgroundColor: '#eee' },
-    modalNote:            { fontSize: 13, color: '#666', lineHeight: 20, backgroundColor: '#FFF9E6', padding: 12, borderRadius: 10 },
-    modalActions:         { flexDirection: 'row', gap: 12 },
-    modalCancel:          { flex: 1, borderWidth: 1, borderColor: '#ccc', borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
-    modalCancelText:      { color: '#888', fontSize: 15, fontWeight: '600' },
-    modalConfirm:         { flex: 2, backgroundColor: '#E63946', borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
-    modalConfirmText:     { color: '#fff', fontSize: 15, fontWeight: '700' },
+    ownerBar:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: C.dark, padding: 16 },
+    ownerBarDot:  { width: 8, height: 8, borderRadius: 4, backgroundColor: C.green },
+    ownerBarText: { color: C.muted, fontSize: 14, fontWeight: '600' },
+    soldBar:      { backgroundColor: C.muted, padding: 16, alignItems: 'center' },
+    soldBarText:  { color: C.surface, fontSize: 14, fontWeight: '600' },
 });

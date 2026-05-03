@@ -6,7 +6,8 @@ export default function Register() {
     return (
         <RegisterScreen
             navigation={{
-                navigate: (screen: string) => router.push(`/${screen.toLowerCase()}` as any),
+                navigate: (screen: string) => router.push(`/${screen}` as any),
+                replace:  (screen: string) => router.replace(`/${screen}` as any),
                 goBack:   () => router.back(),
             }}
         />

@@ -7,6 +7,7 @@ export default function Login() {
         <LoginScreen
             navigation={{
                 navigate: (screen: string) => router.push(`/${screen.toLowerCase()}` as any),
+                replace:  (screen: string) => router.replace(`/${screen.toLowerCase()}` as any),
                 goBack:   () => router.back(),
             }}
         />
